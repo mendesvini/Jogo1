@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Runner de Obstáculos — Bolinha (com imagem)</title>
+<style>
+  :root{
+    --bg:#0b1220; --panel:#0f1724; --accent:#60a5fa; --text:#e6eef8;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:linear-gradient(180deg,#05202f,#071428);font-family:Inter,system-ui,Arial;color:var(--text);-webkit-tap-highlight-color:transparent}
+  .wrap{max-width:1000px;margin:18px auto;padding:12px}
+  header{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
+  h1{font-size:1.05rem;margin:0}
+  .controls{display:flex;gap:8px;align-items:center}
+  button{background:var(--accent);border:0;color:#042;padding:8px 12px;border-radius:8px;cursor:pointer;font-weight:700}
+  .hud{display:flex;gap:12px;align-items:center}
+  .hud div{background:rgba(255,255,255,0.03);padding:8px 10px;border-radius:8px;font-weight:700}
+  canvas{display:block;width:100%;background:linear-gradient(180deg,#7ec8ff,#9ed8ff);border-radius:10px;box-shadow:0 12px 40px rgba(2,6,23,0.6)}
+  .mobile-controls{display:none;margin-top:8px;justify-content:center;gap:8px}
+  .big-btn{padding:12px 18px;border-radius:10px;border:0;background:rgba(255,255,255,0.06);color:var(--text);font-weight:800}
+  @media (max-width:720px){
+    .mobile-controls{display:flex}
+  }
+  .footer{margin-top:8px;color:rgba(255,255,255,0.6);font-size:0.9rem;text-align:center}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Runner — desvie dos obstáculos</h1>
+      <div class="controls">
+        <div class="hud">
+          <div>Score: <span id="score">0</span></div>
+          <div>Nível: <span id="level">1</span></div>
+          <div>Vida: <span id="lives">3</span></div>
+        </div>
+        <button id="restart">Reiniciar</button>
+        <button id="mute">Som: ON</button>
+      </div>
+    </header>
+
+    <canvas id="game" width="900" height="500" aria-label="Jogo de obstáculos"></canvas>
+
+    <div class="mobile-controls">
+      <button id="jumpBtn" class="big-btn">Pular</button>
+      <button id="pauseBtn" class="big-btn">Pausar</button>
+    </div>
+
+    <div class="footer">Controles: <strong>Espaço / W / ↑</strong> para pular. Toque na tela (mobile) ou pressione o botão "Pular".</div>
+  </div>
+
+<script>
+/*
+  Runner de Obstáculos completo:
+  - Score, níveis, dificuldade crescente
+  - Som via WebAudio (jump, coin, hit)
+  - Pulo com espaço / toque
+  - Imagem do personagem (use sua imagem)
+*/
+
+/* ================== CONFIG ================== */
+/* Caminho da imagem (use o caminho local da imagem que você enviou) */
+const IMAGE_URL = "/mnt/data/imagem-1630173764.jpg";
+/* ============================================ */
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const scoreEl = document.getElementById('score');
+const levelEl = document.getElementById('level');
+const livesEl = document.getElementById('lives');
+const restartBtn = document.getElementById('restart');
+const muteBtn = document.getElementById('mute');
+const jumpBtn = document.getElementById('jumpBtn');
+const pauseBtn = document.getElementById('pauseBtn');
+
+let W = canvas.width;
+let H = canvas.height;
+
+// Audio (WebAudio)
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+let soundOn = true;
+
+function playBeep(freq=440, time=0.07, type='sine', gain=0.12){
+  if(!soundOn) return;
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = type;
+  o.frequency.value = freq;
+  g.gain.value = gain;
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start();
+  o.stop(audioCtx.currentTime + time);
+}
+
+// jump sound
+function soundJump(){ playBeep(880,0.08,'sine',0.09); }
+// coin
+function soundCoin(){ playBeep(1200,0.06,'triangle',0.08); }
+// hit
+function soundHit(){ playBeep(220,0.18,'sawtooth',0.15); }
+
+/* =========== GAME STATE =========== */
+let score = 0;
+let level = 1;
+let lives = 3;
+let gameOver = false;
+let paused = false;
+
+// player — we will draw the image clipped in a circle (player looks like a ball)
+const player = {
+  x: 120,
+  y: H/2,
+  radius: 22,
+  vy: 0,
+  gravity: 0.9,
+  jumpForce: -14,
+  onGround: false
+};
+
+// load player image (user image)
+const playerImg = new Image();
+playerImg.src = IMAGE_URL;
+playerImg.onload = ()=>{/* ok */};
+playerImg.onerror = ()=>{ console.warn("Não foi possível carregar a imagem:", IMAGE_URL); };
+
+// obstacles array
+let obstacles = []; // each: {x,y,w,h,speed}
+let coins = []; // collectible coins (optional)
+
+let spawnTimer = 0;
+let spawnInterval = 1400; // ms, will decrease with levels
+
+// difficulty curve: every X points increases level
+const pointsPerLevel = 100;
+
+// input
+const keys = {};
+window.addEventListener('keydown', e=>{
+  keys[e.key] = true;
+  if([' ','Spacebar','Space'].includes(e.key) || e.key === 'w' || e.key === 'W' || e.key === 'ArrowUp'){
+    e.preventDefault();
+    tryJump();
+  }
+});
+window.addEventListener('keyup', e=>{ keys[e.key] = false; });
+
+// mobile/touch jump
+canvas.addEventListener('touchstart', (e)=>{ e.preventDefault(); tryJump(); });
+jumpBtn.addEventListener('click', ()=> tryJump());
+
+// pause
+pauseBtn.addEventListener('click', ()=> {
+  paused = !paused;
+  pauseBtn.textContent = paused ? 'Resumir' : 'Pausar';
+});
+
+// mute
+muteBtn.addEventListener('click', ()=>{
+  soundOn = !soundOn;
+  muteBtn.textContent = soundOn ? 'Som: ON' : 'Som: OFF';
+  if(soundOn && audioCtx.state === 'suspended') audioCtx.resume();
+});
+
+// restart
+restartBtn.addEventListener('click', ()=> init(true));
+
+function tryJump(){
+  if(gameOver || paused) return;
+  // can jump if near ground or allow double jump? we'll allow if vy near 0 (onGround approximated)
+  // simple: if player y is inside play area, allow jump
+  player.vy = player.jumpForce;
+  if(soundOn) soundJump();
+  if(audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+/* ===== utils ===== */
+function rand(min,max){ return Math.random() * (max-min) + min; }
+
+/* ===== spawn obstacle ===== */
+function spawnObstacle(){
+  const gapTop = rand(40, H*0.35);
+  const gapBottom = rand(40, H*0.35);
+  const obstacleWidth = rand(28, 48) * (0.9 + level*0.03);
+  const spaceBetween = Math.max(110 - level*6, 60);
+  // to create "wall with gap" like Flappy: create top and bottom blocks with a vertical gap where the player must pass
+  const gapY = rand(80, H - 120 - spaceBetween);
+  const topH = gapY;
+  const bottomY = gapY + spaceBetween;
+  const bottomH = H - bottomY;
+
+  const baseSpeed = 3 + level*0.6;
+  // push top block
+  obstacles.push({x: W + 40, y: 0, w: obstacleWidth, h: topH, speed: baseSpeed});
+  // push bottom block
+  obstacles.push({x: W + 40, y: bottomY, w: obstacleWidth, h: bottomH, speed: baseSpeed});
+  // optionally add a coin in the middle of the gap
+  const coinX = W + 40 + obstacleWidth/2;
+  const coinY = gapY + spaceBetween/2;
+  if(Math.random() < 0.6){
+    coins.push({x: coinX, y: coinY, r: 9, speed: baseSpeed, collected:false});
+  }
+}
+
+/* ===== update / physics ===== */
+let lastTime = 0;
+function update(dt){
+  if(gameOver || paused) return;
+  // player physics
+  player.vy += player.gravity * (dt/16); // scale by frame time
+  player.y += player.vy * (dt/16);
+
+  // floor/ceiling constraints
+  if(player.y + player.radius > H - 6){
+    player.y = H - 6 - player.radius;
+    player.vy = 0;
+    player.onGround = true;
+  } else {
+    player.onGround = false;
+  }
+  if(player.y - player.radius < 6){
+    player.y = 6 + player.radius;
+    player.vy = 0;
+  }
+
+  // obstacles movement
+  for(let i=obstacles.length-1;i>=0;i--){
+    const o = obstacles[i];
+    o.x -= o.speed * (dt/16);
+    if(o.x + o.w < -50) obstacles.splice(i,1);
+  }
+
+  // coins
+  for(let i=coins.length-1;i>=0;i--){
+    const c = coins[i];
+    c.x -= c.speed * (dt/16);
+    if(c.x + c.r < -50) coins.splice(i,1);
+  }
+
+  // spawn logic
+  spawnTimer += dt;
+  if(spawnTimer > spawnInterval){
+    spawnTimer = 0;
+    spawnObstacle();
+  }
+
+  // collisions: obstacle rect vs player circle approx by rect-vs-circle test
+  for(const o of obstacles){
+    if(circleRectCollision(player.x, player.y, player.radius, o.x, o.y, o.w, o.h)){
+      // hit
+      if(soundOn) soundHit();
+      lives -= 1;
+      updateHUD();
+      // remove obstacles near player to avoid repeated hits
+      obstacles = obstacles.filter(ob => !(Math.abs(ob.x - o.x) < 80 && ob.w === o.w));
+      if(lives <= 0){
+        gameOver = true;
+      }
+      break;
+    }
+  }
+
+  // coins collect
+  for(let i=coins.length-1;i>=0;i--){
+    let c = coins[i];
+    const dx = c.x - player.x;
+    const dy = c.y - player.y;
+    const dist2 = dx*dx + dy*dy;
+    if(dist2 < (c.r + player.radius)*(c.r + player.radius)){
+      // collect
+      score += 20;
+      if(soundOn) soundCoin();
+      coins.splice(i,1);
+      updateHUD();
+    }
+  }
+
+  // scoring over time: add small amount per frame
+  score += Math.floor(dt * 0.02);
+  updateHUD();
+
+  // level up
+  const newLevel = Math.floor(score / pointsPerLevel) + 1;
+  if(newLevel > level){
+    level = newLevel;
+    // tighten spawn interval moderately and increase obstacle speed handled in spawn
+    spawnInterval = Math.max(650, 1400 - (level-1)*90);
+    if(soundOn) playBeep(1500,0.08,'square',0.09);
+  }
+}
+
+/* ===== collision helpers ===== */
+function circleRectCollision(cx, cy, r, rx, ry, rw, rh){
+  // closest point
+  const closestX = Math.max(rx, Math.min(cx, rx + rw));
+  const closestY = Math.max(ry, Math.min(cy, ry + rh));
+  const dx = cx - closestX;
+  const dy = cy - closestY;
+  return (dx*dx + dy*dy) < (r*r);
+}
+
+/* ===== draw ===== */
+function draw(){
+  // background gradient / sky
+  ctx.clearRect(0,0,W,H);
+  // sky (simple)
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0, '#9fe0ff');
+  g.addColorStop(1, '#60b0ff');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,W,H);
+
+  // ground
+  ctx.fillStyle = '#5c3b1a';
+  ctx.fillRect(0, H-6, W, 6);
+
+  // obstacles
+  ctx.fillStyle = '#2b8a3e';
+  for(const o of obstacles){
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    // outline
+    ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+    ctx.strokeRect(o.x, o.y, o.w, o.h);
+  }
+
+  // coins
+  for(const c of coins){
+    ctx.beginPath();
+    ctx.fillStyle = 'gold';
+    ctx.arc(c.x, c.y, c.r, 0, Math.PI*2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.1)';
+    ctx.stroke();
+  }
+
+  // draw player as a circle filled with the uploaded image (pattern)
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.radius, 0, Math.PI*2);
+  ctx.closePath();
+  ctx.clip();
+
+  // if image loaded, draw it; otherwise fallback to red circle
+  if(playerImg.complete && playerImg.naturalWidth !== 0){
+    // draw image centered on player with size covering diameter
+    const d = player.radius * 2;
+    ctx.drawImage(playerImg, player.x - player.radius, player.y - player.radius, d, d);
+  } else {
+    ctx.fillStyle = 'red';
+    ctx.fillRect(player.x - player.radius, player.y - player.radius, player.radius*2, player.radius*2);
+  }
+  ctx.restore();
+
+  // HUD text (small)
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  ctx.font = '14px system-ui';
+  ctx.fillText(`Score: ${score}`, 12, 20);
+  ctx.fillText(`Level: ${level}`, 12, 40);
+  ctx.fillText(`Lives: ${lives}`, 12, 60);
+
+  if(gameOver){
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0,0,W,H);
+    ctx.fillStyle = '#fff';
+    ctx.font = '36px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('Game Over', W/2, H/2 - 10);
+    ctx.font = '18px system-ui';
+    ctx.fillText(`Score final: ${score}`, W/2, H/2 + 18);
+    ctx.textAlign = 'start';
+  }
+}
+
+/* ===== main loop ===== */
+function loop(ts){
+  if(!lastTime) lastTime = ts;
+  const dt = ts - lastTime;
+  lastTime = ts;
+  if(!gameOver && !paused){
+    update(dt);
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+/* ===== HUD update ===== */
+function updateHUD(){
+  scoreEl.textContent = score;
+  levelEl.textContent = level;
+  livesEl.textContent = lives;
+}
+
+/* ===== resize handling ===== */
+function resize(){
+  // keep internal resolution constant but adapt drawing scale by CSS — we use fixed canvas size to keep physics predictable
+  // could be improved to be fully responsive by computing scale factor
+}
+window.addEventListener('resize', resize);
+
+/* ===== init ===== */
+function init(resetAll=false){
+  score = resetAll ? 0 : score;
+  level = resetAll ? 1 : level;
+  lives = resetAll ? 3 : lives;
+  gameOver = false;
+  paused = false;
+  obstacles = [];
+  coins = [];
+  spawnTimer = 0;
+  spawnInterval = 1400;
+  player.y = H/2;
+  player.vy = 0;
+  lastTime = 0;
+  updateHUD();
+}
+init(true);
+requestAnimationFrame(loop);
+
+/* ===== expose some debugging helpers (optional) ===== */
+window._game = { obstacles, coins, player, init };
+
+/* ===== touch-friendly: show on-screen hint (already have mobile button) ===== */
+</script>
+</body>
+</html>
